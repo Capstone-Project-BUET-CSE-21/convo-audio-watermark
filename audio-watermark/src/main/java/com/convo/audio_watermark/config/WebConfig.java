@@ -48,6 +48,12 @@ public class WebConfig {
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/audio-watermark/detect").permitAll()
                         .requestMatchers("/actuator/health").permitAll()
+                        // A rejected request (400/403/404/500) is forwarded by
+                        // the servlet container to /error, and that forward runs
+                        // through this chain again without the original
+                        // request's authentication. Unless /error is open, the
+                        // entry point above replaces the real status with 401.
+                        .requestMatchers("/error").permitAll()
                         .anyRequest().authenticated())
                 .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
 
