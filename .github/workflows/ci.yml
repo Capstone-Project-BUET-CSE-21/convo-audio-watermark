@@ -18,8 +18,11 @@ permissions:
     contents: read
 
 concurrency:
-    group: audio-watermark-deploy
-    cancel-in-progress: true
+    # One group per branch or pull request. A newer run replaces an older one
+    # on the same pull request; on a deploy branch it waits instead, so a
+    # deploy is never cancelled part-way and pull requests never touch it.
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
     test:
