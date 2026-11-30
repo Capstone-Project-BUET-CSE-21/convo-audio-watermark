@@ -266,7 +266,7 @@ public class WatermarkDetectionService {
         if (fastPathResponse.isWatermarkDetected()) {
             log.info("watermark-detect[{}] detected via fast path — total request time {} ms",
                     sessionId, (System.nanoTime() - requestStartNanos) / 1_000_000);
-            return fastPathResponse;
+            return withTruncationNote(fastPathResponse, decoded);
         }
 
         // ── 3b. Fallback: full exhaustive cycle-bounded search, locking from
@@ -298,7 +298,18 @@ public class WatermarkDetectionService {
         }
         log.info("watermark-detect[{}] total request time {} ms",
                 sessionId, (System.nanoTime() - requestStartNanos) / 1_000_000);
-        return closest;
+        return withTruncationNote(closest, decoded);
+    }
+
+    // Says so in the result when only the start of a long recording was searched.
+    private WatermarkDetectionResponse withTruncationNote(
+            WatermarkDetectionResponse response, WatermarkAudioDecoder.DecodedAudio decoded) {
+        if (response != null && decoded.truncated) {
+            response.setMessage(response.getMessage() + String.format(
+                    " | only the first %d minutes of the recording were analysed",
+                    audioDecoder.maxDecodedSeconds() / 60));
+        }
+        return response;
     }
 
     /**

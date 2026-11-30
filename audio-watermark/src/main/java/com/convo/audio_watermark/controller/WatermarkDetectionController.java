@@ -4,6 +4,8 @@ import com.convo.audio_watermark.dto.WatermarkDetectionResponse;
 import com.convo.audio_watermark.service.WatermarkDetectionService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -12,6 +14,7 @@ import org.springframework.web.multipart.MultipartFile;
 import javax.sound.sampled.UnsupportedAudioFileException;
 import java.io.IOException;
 import java.util.Map;
+import java.util.concurrent.Semaphore;
 
 /**
  * REST controller for the watermark detection endpoint.
@@ -38,6 +41,10 @@ import java.util.Map;
  *   "userDisplayNames":   { "&lt;userId&gt;": "Alice", ... },
  *   "message": "Watermark detected (full search). Detected user: 'Alice' | consistency=18.7 (threshold 6.0), ..."
  * }
+ *
+ * Response 429 (with Retry-After) when two detections are already running.
+ * Only the first 10 minutes of a recording are analysed; the message says so
+ * when a recording was longer.
  * </pre>
  */
 @RestController
@@ -46,6 +53,14 @@ public class WatermarkDetectionController {
 
     private static final Logger log = LoggerFactory.getLogger(WatermarkDetectionController.class);
 
+    // One detection already spreads its search over every CPU core (see
+    // WatermarkSearchEngine), so running more at once only slows each of them,
+    // and this endpoint is open to anyone with a meeting code. Beyond this
+    // many, a request is turned away with 429 to try again shortly.
+    private static final int MAX_CONCURRENT_DETECTIONS = 2;
+    private static final String RETRY_AFTER_SECONDS = "30";
+
+    private final Semaphore detectionSlots = new Semaphore(MAX_CONCURRENT_DETECTIONS);
     private final WatermarkDetectionService detectionService;
 
     public WatermarkDetectionController(WatermarkDetectionService detectionService) {
@@ -73,6 +88,12 @@ public class WatermarkDetectionController {
                     .body(Map.of("error", "sessionId must not be blank."));
         }
 
+        if (!detectionSlots.tryAcquire()) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .header(HttpHeaders.RETRY_AFTER, RETRY_AFTER_SECONDS)
+                    .body(Map.of("error", "The detector is busy with other recordings. Please try again in a minute."));
+        }
+
         try {
             WatermarkDetectionResponse response = detectionService.detect(audioFile, sessionId);
             return ResponseEntity.ok(response);
@@ -97,6 +118,8 @@ public class WatermarkDetectionController {
             log.error("Unexpected error during watermark detection for sessionId={}", sessionId, e);
             return ResponseEntity.internalServerError()
                     .body(Map.of("error", "An unexpected error occurred during detection."));
+        } finally {
+            detectionSlots.release();
         }
     }
 }

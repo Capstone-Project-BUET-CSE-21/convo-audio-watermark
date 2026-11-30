@@ -12,9 +12,10 @@ import javax.sound.sampled.UnsupportedAudioFileException;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -33,15 +34,48 @@ class WatermarkAudioDecoder {
     private static final int DEFAULT_SAMPLE_RATE = 48000;
 
     /** Max time to let a single ffmpeg transcode run before giving up. */
-    private static final long FFMPEG_TIMEOUT_SECONDS = 60;
+    private static final Duration FFMPEG_TIMEOUT = Duration.ofSeconds(60);
+
+    /**
+     * Only this much of a recording is decoded and searched. Detection needs
+     * seconds of audio, not hours; without a cap, a 50 MB upload (about 50
+     * minutes of MP3) decodes to hundreds of megabytes of samples, and the
+     * fast path's scoring grows with the recording's length.
+     */
+    private static final int MAX_DECODED_SECONDS = 600;
+
+    /** Most of ffmpeg's error output to include in an exception message. */
+    private static final int MAX_FFMPEG_OUTPUT_CHARS = 2000;
 
     static final class DecodedAudio {
         final float[] samples;
         final float sampleRate;
-        DecodedAudio(float[] samples, float sampleRate) {
+        // True when the recording ran past maxDecodedSeconds and was cut there.
+        final boolean truncated;
+        DecodedAudio(float[] samples, float sampleRate, boolean truncated) {
             this.samples = samples;
             this.sampleRate = sampleRate;
+            this.truncated = truncated;
         }
+    }
+
+    private final String ffmpegCommand;
+    private final Duration ffmpegTimeout;
+    private final int maxDecodedSeconds;
+
+    public WatermarkAudioDecoder() {
+        this("ffmpeg", FFMPEG_TIMEOUT, MAX_DECODED_SECONDS);
+    }
+
+    // For tests: a stand-in ffmpeg, a shorter timeout, or a smaller cap.
+    WatermarkAudioDecoder(String ffmpegCommand, Duration ffmpegTimeout, int maxDecodedSeconds) {
+        this.ffmpegCommand = ffmpegCommand;
+        this.ffmpegTimeout = ffmpegTimeout;
+        this.maxDecodedSeconds = maxDecodedSeconds;
+    }
+
+    int maxDecodedSeconds() {
+        return maxDecodedSeconds;
     }
 
     /**
@@ -51,7 +85,7 @@ class WatermarkAudioDecoder {
     @PostConstruct
     public void verifyFfmpegAvailable() {
         try {
-            Process p = new ProcessBuilder("ffmpeg", "-version").start();
+            Process p = new ProcessBuilder(ffmpegCommand, "-version").start();
             boolean finished = p.waitFor(10, TimeUnit.SECONDS);
             if (!finished || p.exitValue() != 0) {
                 throw new IllegalStateException("ffmpeg check failed or timed out");
@@ -121,9 +155,17 @@ class WatermarkAudioDecoder {
                     false);
 
             try (AudioInputStream pcm = AudioSystem.getAudioInputStream(pcmFormat, ais)) {
-                return new DecodedAudio(pcmBytesToFloats(pcm.readAllBytes()), sampleRate);
+                return readCapped(pcm, sampleRate);
             }
         }
+    }
+
+    // Reads at most maxDecodedSeconds of 16-bit mono PCM, noting whether more remained.
+    private DecodedAudio readCapped(AudioInputStream pcm, float sampleRate) throws IOException {
+        long maxBytes = 2L * maxDecodedSeconds * Math.round(sampleRate);
+        byte[] bytes = pcm.readNBytes((int) Math.min(maxBytes, Integer.MAX_VALUE - 8));
+        boolean truncated = pcm.read(new byte[2]) > 0;
+        return new DecodedAudio(pcmBytesToFloats(bytes), sampleRate, truncated);
     }
 
     private DecodedAudio decodeUsingFfmpeg(byte[] fileBytes, String originalFilename, int targetSampleRate)
@@ -131,13 +173,22 @@ class WatermarkAudioDecoder {
 
         Path inputPath = Files.createTempFile("watermark-in-", extractExtension(originalFilename));
         Path outputPath = Files.createTempFile("watermark-out-", ".wav");
+        Path logPath = Files.createTempFile("watermark-ffmpeg-", ".log");
 
         try {
             Files.write(inputPath, fileBytes);
 
             List<String> command = List.of(
-                    "ffmpeg",
+                    ffmpegCommand,
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel", "error",
                     "-y",
+                    // The upload is untrusted: read only the file itself, so a
+                    // playlist-style input can't make ffmpeg fetch URLs.
+                    "-protocol_whitelist", "file",
+                    // Read only as much as gets searched (see MAX_DECODED_SECONDS).
+                    "-t", String.valueOf(maxDecodedSeconds),
                     "-i", inputPath.toString(),
                     "-ac", "1",
                     "-ar", String.valueOf(targetSampleRate),
@@ -146,26 +197,30 @@ class WatermarkAudioDecoder {
 
             ProcessBuilder pb = new ProcessBuilder(command);
             pb.redirectErrorStream(true);
+            // To a file, not a pipe: a pipe has to be drained while ffmpeg
+            // runs, and draining it blocks until ffmpeg exits, so the timeout
+            // below could never fire.
+            pb.redirectOutput(logPath.toFile());
             Process process = pb.start();
-
-            String ffmpegOutput;
-            try (InputStream is = process.getInputStream()) {
-                ffmpegOutput = new String(is.readAllBytes());
-            }
 
             boolean finished;
             try {
-                finished = process.waitFor(FFMPEG_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                finished = process.waitFor(ffmpegTimeout.toMillis(), TimeUnit.MILLISECONDS);
             } catch (InterruptedException ie) {
+                process.destroyForcibly();
                 Thread.currentThread().interrupt();
                 throw new IOException("Interrupted while waiting for ffmpeg", ie);
             }
 
             if (!finished) {
                 process.destroyForcibly();
-                throw new IOException("ffmpeg timed out while decoding audio");
+                throw new IOException("ffmpeg timed out after " + ffmpegTimeout.toSeconds() + " s while decoding audio");
             }
             if (process.exitValue() != 0) {
+                String ffmpegOutput = new String(Files.readAllBytes(logPath), StandardCharsets.UTF_8);
+                if (ffmpegOutput.length() > MAX_FFMPEG_OUTPUT_CHARS) {
+                    ffmpegOutput = ffmpegOutput.substring(0, MAX_FFMPEG_OUTPUT_CHARS) + "...";
+                }
                 throw new IOException("ffmpeg failed to decode audio (exit=" + process.exitValue()
                         + "): " + ffmpegOutput);
             }
@@ -183,7 +238,11 @@ class WatermarkAudioDecoder {
                         sampleRate, 16, 1, 2, sampleRate, false);
 
                 try (AudioInputStream pcm = AudioSystem.getAudioInputStream(pcmFormat, ais)) {
-                    return new DecodedAudio(pcmBytesToFloats(pcm.readAllBytes()), sampleRate);
+                    float[] samples = pcmBytesToFloats(pcm.readAllBytes());
+                    // ffmpeg already stopped at the cap (-t), so output that
+                    // reaches it means the recording ran on past it.
+                    boolean truncated = samples.length >= (long) (maxDecodedSeconds - 1) * Math.round(sampleRate);
+                    return new DecodedAudio(samples, sampleRate, truncated);
                 }
             } catch (UnsupportedAudioFileException uafe) {
                 throw new IOException("ffmpeg produced a WAV file that could not be read back", uafe);
@@ -192,6 +251,7 @@ class WatermarkAudioDecoder {
         } finally {
             Files.deleteIfExists(inputPath);
             Files.deleteIfExists(outputPath);
+            Files.deleteIfExists(logPath);
         }
     }
 
