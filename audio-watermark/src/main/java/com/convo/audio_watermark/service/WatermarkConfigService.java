@@ -5,7 +5,6 @@ import com.convo.audio_watermark.repository.WatermarkConfigRepository;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.time.LocalDateTime;
@@ -28,7 +27,10 @@ public class WatermarkConfigService {
     private static final int MIN_SAMPLE_RATE = 8000;
     private static final int MAX_SAMPLE_RATE = 384000;
 
-    @Transactional
+    // Not @Transactional on purpose. Each repository call below runs in its
+    // own transaction, so an insert that fails on a unique constraint can be
+    // retried; inside one transaction the first failure dooms every retry
+    // (and the HTTP call to convo-backend would hold a database connection).
     public WatermarkConfig getOrCreateConfig(String roomId, String userId, Integer sampleRate) {
 
         if (sampleRate != null && (sampleRate < MIN_SAMPLE_RATE || sampleRate > MAX_SAMPLE_RATE)) {
@@ -50,24 +52,43 @@ public class WatermarkConfigService {
                     "No meeting participant found for roomId=" + roomId + " and userId=" + userId);
         }
 
-        // Check if seed already exists for this meeting participant
-        Optional<WatermarkConfig> existing = repository.findByMeetingCodeAndUserId(roomId, userUuid);
-
-        if (existing.isPresent()) {
-            WatermarkConfig config = existing.get();
-            // Latest device wins: a participant who rejoins on hardware with
-            // a different default rate embeds at the new rate from then on.
-            // A recording made on the earlier device would then be resampled
-            // to the wrong rate at detection; one rate per participant per
-            // meeting is accepted as good enough.
-            if (sampleRate != null && !sampleRate.equals(config.getSampleRate())) {
-                config.setSampleRate(sampleRate);
-                return repository.save(config);
+        for (int attempt = 1; ; attempt++) {
+            Optional<WatermarkConfig> existing = repository.findByMeetingCodeAndUserId(roomId, userUuid);
+            if (existing.isPresent()) {
+                return withSampleRate(existing.get(), sampleRate);
             }
-            return config;
+            try {
+                return repository.saveAndFlush(newConfig(roomId, userUuid, sampleRate));
+            } catch (DataIntegrityViolationException conflict) {
+                // Either a simultaneous request (another tab, a retry) just
+                // created this participant's config, which the next pass
+                // finds, or another participant took this seed after
+                // generateUniqueSeed checked it, and the next pass draws a
+                // new one. The seed column's unique constraint, not that
+                // check, is what guarantees seeds never repeat.
+                if (attempt == MAX_CREATE_ATTEMPTS) {
+                    throw conflict;
+                }
+            }
         }
+    }
 
-        // Generate new unique seed
+    private static final int MAX_CREATE_ATTEMPTS = 5;
+
+    // Latest device wins: a participant who rejoins on hardware with a
+    // different default rate embeds at the new rate from then on. A recording
+    // made on the earlier device would then be resampled to the wrong rate at
+    // detection; one rate per participant per meeting is accepted as good
+    // enough.
+    private WatermarkConfig withSampleRate(WatermarkConfig config, Integer sampleRate) {
+        if (sampleRate != null && !sampleRate.equals(config.getSampleRate())) {
+            config.setSampleRate(sampleRate);
+            return repository.save(config);
+        }
+        return config;
+    }
+
+    private WatermarkConfig newConfig(String roomId, UUID userUuid, Integer sampleRate) {
         WatermarkConfig config = new WatermarkConfig();
         config.setMeetingCode(roomId);
         config.setUserId(userUuid);
@@ -95,34 +116,12 @@ public class WatermarkConfigService {
         // preference.
         config.setCycleSeconds(4.0);
         config.setSampleRate(sampleRate);
-
-        return saveWithUniqueSeedRetry(config);
+        return config;
     }
 
-    // existsBySeed below is a cheap pre-filter, not a race-safe guarantee:
-    // two concurrent issuances could both pass it for the same seed before
-    // either saves. The seed column's DB-level unique constraint is what
-    // actually enforces uniqueness; a losing concurrent writer gets a
-    // constraint violation here, on saveAndFlush (which forces it to
-    // surface immediately rather than at eventual transaction commit), and
-    // retries with a fresh seed rather than failing the request outright.
-    private static final int MAX_SEED_SAVE_ATTEMPTS = 5;
-
-    private WatermarkConfig saveWithUniqueSeedRetry(WatermarkConfig config) {
-        for (int attempt = 1; attempt <= MAX_SEED_SAVE_ATTEMPTS; attempt++) {
-            try {
-                return repository.saveAndFlush(config);
-            } catch (DataIntegrityViolationException conflict) {
-                if (attempt == MAX_SEED_SAVE_ATTEMPTS) {
-                    throw conflict;
-                }
-                config.setSeed(generateUniqueSeed());
-            }
-        }
-        throw new IllegalStateException("unreachable");
-    }
-
-    // Generate a unique 6-character alphanumeric seed
+    // A 6-character seed not yet in use. The check is a cheap pre-filter, not
+    // a race-safe guarantee: a concurrent issuance can take the same seed
+    // before this one is saved (see getOrCreateConfig's retry).
     private String generateUniqueSeed() {
         String seed;
         do {
