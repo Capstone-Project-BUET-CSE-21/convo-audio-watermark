@@ -792,6 +792,9 @@ final class WatermarkDsp {
      * One step of mulberry32 — exact port of the browser embedder's
      * _createMulberry32(). The sum is wrapped to 32 bits before the XOR, as
      * JS's ^ does; otherwise its carry lands in bit 18 of the output.
+     *
+     * mulberry32 is by Tommy Ettinger, dedicated to the public domain (CC0):
+     * https://gist.github.com/tommyettinger/46a874533244883189143505d203312c
      */
     static double mulberry32Next(long[] state) {
         state[0] = (state[0] + 0x6d2b79f5L) & 0xFFFFFFFFL;
