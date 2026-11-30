@@ -788,12 +788,16 @@ final class WatermarkDsp {
         return hash;
     }
 
-    /** One step of mulberry32 — exact port of JS mulberry32(). */
+    /**
+     * One step of mulberry32 — exact port of the browser embedder's
+     * _createMulberry32(). The sum is wrapped to 32 bits before the XOR, as
+     * JS's ^ does; otherwise its carry lands in bit 18 of the output.
+     */
     static double mulberry32Next(long[] state) {
         state[0] = (state[0] + 0x6d2b79f5L) & 0xFFFFFFFFL;
         long s = state[0];
         long t = imul32(s ^ (s >>> 15), 1L | s);
-        t = (t + imul32(t ^ (t >>> 7), 61L | t)) ^ t;
+        t = ((t + imul32(t ^ (t >>> 7), 61L | t)) & 0xFFFFFFFFL) ^ t;
         t = (t ^ (t >>> 14)) & 0xFFFFFFFFL;
         return t / 4294967296.0;
     }

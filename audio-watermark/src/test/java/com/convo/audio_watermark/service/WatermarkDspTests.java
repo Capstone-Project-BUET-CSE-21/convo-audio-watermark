@@ -8,12 +8,41 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * The frequency-domain stage-1 score (WatermarkDsp.scoreSpectral) against
- * the exact time-domain score it stands in for (scoreWithAnalysis).
+ * the exact time-domain score it stands in for (scoreWithAnalysis), and the
+ * detector's pseudo-noise generator against the browser embedder's.
  */
 class WatermarkDspTests {
 
     private static final int HOP = 256, N = 512, BANDS = 24, HOPS_PER_CYCLE = 750, FRAMES = 160;
     private static final double MARGIN = Math.pow(10.0, 4.0 / 20.0);
+
+    @Test
+    void pseudoNoiseDrawsMatchTheBrowserEmbedder() {
+        // Produced by _hashString, _stateAfterDraws and _createMulberry32 in convo-frontend's
+        // public/audio-watermark/audio-processor.worklet.js, as 32-bit integers (draw * 2^32).
+        // Draws 1 and 3 from the seed, and 1, 2, 3, 5 and 7 from the last frame of the
+        // cycle, are ones where the sum in mulberry32 carries past 32 bits.
+        long seedState = WatermarkDsp.hashString("TEST01");
+        assertThat(seedState).isEqualTo(3504333702L);
+        assertDraws(seedState,
+                1379137093L, 3149470587L, 2482404334L, 2373882901L,
+                2908635935L, 398478249L, 596979164L, 2053746222L);
+
+        long lastFrameState = WatermarkDsp.stateAfterDraws(seedState, 749L * N);
+        assertThat(lastFrameState).isEqualTo(948143494L);
+        assertDraws(lastFrameState,
+                1727333664L, 1998138542L, 2841518540L, 1806707379L,
+                686661093L, 2065116202L, 2596430545L, 746693596L);
+    }
+
+    private static void assertDraws(long initialState, long... expected) {
+        long[] state = {initialState};
+        for (int i = 0; i < expected.length; i++) {
+            assertThat(WatermarkDsp.mulberry32Next(state) * 4294967296.0)
+                    .as("draw %d", i)
+                    .isEqualTo((double) expected[i]);
+        }
+    }
 
     @Test
     void spectralScoreRanksCandidatesLikeTheExactScore() {
